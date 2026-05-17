@@ -389,6 +389,7 @@ const micBpm        = document.getElementById('mic-bpm');
 // =========================================================
 micBtn.addEventListener('click', startMic);
 micStop.addEventListener('click', stop);
+displayWrap.addEventListener('touchend', e => { e.preventDefault(); handleTap(); }, { passive: false });
 document.addEventListener('keydown', e => {
   if (e.key === 't' || e.key === 'T') handleTap();
   if (e.key === 'n' || e.key === 'N') triggerNextScene();

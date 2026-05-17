@@ -1,0 +1,597 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>ASCII Visualizer</title>
+<style>
+  html, body {
+    margin: 0; padding: 0;
+    background: #000; color: #fff;
+    font-family: monospace;
+    height: 100vh; overflow: hidden;
+  }
+  #stage {
+    height: 100vh;
+    display: flex; align-items: center; justify-content: center;
+    flex-direction: column; gap: 20px;
+  }
+  #display-wrap {
+    position: relative;
+  }
+  #display, #treeline-layer {
+    font-family: monospace; font-size: 22px;
+    line-height: 1; letter-spacing: 4px;
+    margin: 0; white-space: pre; text-align: center;
+  }
+  #treeline-layer {
+    position: absolute; top: 0; left: 0; right: 0;
+    color: #fff; pointer-events: none;
+  }
+  #start-ui {
+    display: flex; flex-direction: column;
+    align-items: center; gap: 20px;
+  }
+  #mic-btn {
+    background: #fff; color: #000; border: none;
+    padding: 14px 28px; font-size: 14px;
+    font-family: monospace; letter-spacing: 2px; cursor: pointer;
+  }
+  #mic-btn:hover { background: #ccc; }
+  #hint { margin: 0; font-size: 11px; color: #555; letter-spacing: 2px; }
+  #error {
+    color: #f55; font-size: 12px; letter-spacing: 1px;
+    max-width: 360px; text-align: center; line-height: 1.5;
+  }
+  #mic-stop {
+    position: fixed; bottom: 1.5rem; right: 2rem;
+    background: none; border: none; color: #fff;
+    font-family: monospace; font-size: 10px; letter-spacing: 2px;
+    cursor: pointer; opacity: 0.25; transition: opacity 0.2s; padding: 4px 0;
+  }
+  #mic-stop:hover { opacity: 0.7; }
+  #mic-bpm {
+    position: fixed; bottom: 3.2rem; left: 2rem;
+    font-family: monospace; font-size: 10px; letter-spacing: 1px;
+    color: #888;
+  }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+
+<div id="stage">
+  <div id="start-ui">
+    <button id="mic-btn">MIC</button>
+  </div>
+  <div id="display-wrap" hidden>
+    <pre id="display"></pre>
+    <pre id="treeline-layer"></pre>
+  </div>
+  <p id="hint" hidden>play music near your microphone</p>
+  <p id="error" hidden></p>
+</div>
+
+<button id="mic-stop" hidden>[ stop ]</button>
+<span id="mic-bpm" hidden></span>
+
+<script>
+// =========================================================
+// ASCII Music Visualizer — mic-only build (GitHub Pages)
+// =========================================================
+
+// ---- Core constants ----
+const CHARS        = " .`',:;~-=+*!|1<>{}[]#%$&@";
+const PLASMA_CHARS = ' .:-=+*#%@';
+const SENSITIVITY = 1.6;
+const FFT_SIZE    = 512;
+const CHAR_W      = 17, CHAR_H = 22;
+
+// Frequency band bin boundaries (44100Hz + FFT 512, bin ≈ 86Hz)
+const S = 3, P = 15, M = 80, H = 160;
+
+// Scene / phrase constants
+const PHRASE_BEATS     = 32; // scene switch every 32 beats
+const TRANSITION_BEATS = 4;  // wipe duration in beats
+
+// =========================================================
+// Simplex noise
+// =========================================================
+const _F2 = 0.5 * (Math.sqrt(3) - 1);
+const _G2 = (3 - Math.sqrt(3)) / 6;
+const _perm = (() => {
+  const p = Array.from({length: 256}, (_, i) => i);
+  let seed = 42;
+  for (let i = 255; i > 0; i--) {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    const j = seed % (i + 1);
+    [p[i], p[j]] = [p[j], p[i]];
+  }
+  const q = new Uint8Array(512);
+  for (let i = 0; i < 512; i++) q[i] = p[i & 255];
+  return q;
+})();
+const _grad2 = [[1,1],[-1,1],[1,-1],[-1,-1],[1,0],[-1,0],[0,1],[0,-1]];
+function simplex2(xin, yin) {
+  const s  = (xin + yin) * _F2, i = Math.floor(xin + s), j = Math.floor(yin + s);
+  const t  = (i + j) * _G2;
+  const x0 = xin - (i - t), y0 = yin - (j - t);
+  const i1  = x0 > y0 ? 1 : 0, j1 = x0 > y0 ? 0 : 1;
+  const x1  = x0 - i1 + _G2, y1 = y0 - j1 + _G2;
+  const x2  = x0 - 1 + 2*_G2, y2 = y0 - 1 + 2*_G2;
+  const ii  = i & 255, jj = j & 255;
+  const g0  = _grad2[_perm[ii      + _perm[jj     ]] % 8];
+  const g1  = _grad2[_perm[ii + i1 + _perm[jj + j1]] % 8];
+  const g2  = _grad2[_perm[ii + 1  + _perm[jj + 1 ]] % 8];
+  let n0 = 0, n1 = 0, n2 = 0;
+  let t0 = 0.5 - x0*x0 - y0*y0; if (t0 > 0) { t0 *= t0; n0 = t0*t0*(g0[0]*x0+g0[1]*y0); }
+  let t1 = 0.5 - x1*x1 - y1*y1; if (t1 > 0) { t1 *= t1; n1 = t1*t1*(g1[0]*x1+g1[1]*y1); }
+  let t2 = 0.5 - x2*x2 - y2*y2; if (t2 > 0) { t2 *= t2; n2 = t2*t2*(g2[0]*x2+g2[1]*y2); }
+  return 70 * (n0 + n1 + n2);
+}
+
+// =========================================================
+// Scene 1: Radial burst
+// =========================================================
+function sceneRadialBurst(x, y, audio) {
+  const adx = Math.abs(x), ady = Math.abs(y);
+  const dist = Math.sqrt(adx*adx + ady*ady);
+  const angle   = Math.atan2(ady, adx);
+  const angFrac = angle / (Math.PI / 2);
+
+  const subBin   = Math.min(S-1,   Math.floor(angFrac * S));
+  const padBin   = S + Math.min(P-S-1, Math.floor(angFrac * (P-S)));
+  const midBin   = P + Math.min(M-P-1, Math.floor(angFrac * (M-P)));
+  const highsBin = M + Math.min(H-M-1, Math.floor(angFrac * (H-M)));
+
+  const sV = Math.min(1, (audio.freqData[subBin]   / 255) * SENSITIVITY       / Math.max(audio.peakSub,   0.05));
+  const pV = Math.min(1, (audio.freqData[padBin]   / 255) * SENSITIVITY * 1.2 / Math.max(audio.peakPads,  0.05));
+  const mV = Math.min(1, (audio.freqData[midBin]   / 255) * SENSITIVITY * 1.6 / Math.max(audio.peakMids,  0.05));
+  const hV = Math.min(1, (audio.freqData[highsBin] / 255) * SENSITIVITY * 2.5 / Math.max(audio.peakHighs, 0.05));
+
+  const nd = dist / audio.effectiveRadius;
+  let sW = 0, pW = 0, mW = 0, hW = 0;
+  if (nd <= 0.33) {
+    const t = nd / 0.33; sW = 1-t; pW = t;
+  } else if (nd <= 0.67) {
+    const t = (nd - 0.33) / 0.34; pW = 1-t; mW = t;
+  } else {
+    const t = Math.min(1, (nd - 0.67) / 0.33); mW = 1-t; hW = t;
+  }
+
+  let signal = sV*sW + pV*pW + mV*mW + hV*hW;
+  signal += audio.impactEnvelope * Math.max(0, 1 - nd * 1.5);
+
+  const noiseAmp = Math.min(0.45, audio.rawPads * 0.5 + audio.rawMids * 0.3);
+  const noiseVal = (simplex2(adx * 2.5 + audio.noiseT, ady * 2.5 + audio.noiseT * 0.71) + 1) / 2;
+  signal += noiseVal * noiseAmp;
+
+  // Ring gate: multiplicative so troughs stay dark even at full volume.
+  const rippleDist  = Math.sqrt((adx * 0.77) ** 2 + ady ** 2);
+  const ringFreq    = 8 + audio.normHighs * 8;
+  const ringGate    = ((Math.sin(rippleDist * ringFreq - audio.noiseT * 3) + 1) / 2) ** 2;
+  const gateStrength = Math.min(1, audio.rawMids * 2.5 + audio.rawHighs * 2.0);
+  signal *= 1 - gateStrength + gateStrength * ringGate;
+
+  const falloff   = Math.max(0, 1 - nd * 0.85);
+  const intensity = Math.min(0.999, Math.max(0, signal * falloff));
+  const threshold = 0.18 - audio.normSub * 0.14;
+  if (intensity < threshold) return ' ';
+  return CHARS[Math.min(CHARS.length - 1, Math.floor(intensity * CHARS.length))];
+}
+
+// =========================================================
+// Scene 2: Northern lights
+// =========================================================
+function groundAt(xFrac) {
+  return 0.82 + 0.055 * Math.sin(xFrac * Math.PI * 2 + 0.5);
+}
+
+const RIBBONS = [
+  { baseSky: 0.22, amp: 0.06, freq: 2.5, speed: 6.0, phase: 0.0, thick: 0.07 },
+  { baseSky: 0.42, amp: 0.09, freq: 1.8, speed: 8.5, phase: 1.8, thick: 0.12 },
+  { baseSky: 0.60, amp: 0.05, freq: 3.2, speed: 4.5, phase: 3.5, thick: 0.06 },
+];
+
+function sceneNorthernLights(x, y, audio) {
+  const xFrac = (x + 1) / 2;
+  const yFrac = (y + 1) / 2;
+  const ground = groundAt(xFrac);
+
+  if (yFrac >= ground) return ' ';
+
+  const skyFrac = yFrac / ground;
+  const t = audio.noiseT;
+
+  const thickMod = 0.55 + audio.normHighs * 0.3;
+
+  let bright = 0, brightestSlope = 0;
+  for (const rb of RIBBONS) {
+    const centerSky = rb.baseSky + rb.amp * Math.sin(x * rb.freq + t * rb.speed + rb.phase);
+    const dist = Math.abs(skyFrac - centerSky);
+    const b = Math.max(0, 1 - dist / (rb.thick * thickMod));
+    if (b > bright) {
+      bright = b;
+      brightestSlope = rb.amp * rb.freq * Math.cos(x * rb.freq + t * rb.speed + rb.phase);
+    }
+  }
+
+  bright *= 0.4 + audio.normHighs * 0.45 + audio.normMids * 0.15;
+  bright  = Math.min(1, bright + audio.impactEnvelope * 0.08);
+
+  const threshold = 0.22 - audio.normHighs * 0.08;
+  if (bright < threshold) return ' ';
+
+  if      (bright < 0.25)             return "'";
+  else if (bright < 0.50)             return ':';
+  else if (bright >= 0.85)            return '*';
+  else if (brightestSlope >  0.05)    return '\\';
+  else if (brightestSlope < -0.05)    return '/';
+  else                                return '|';
+}
+
+// =========================================================
+// Scene 3: Plasma
+// =========================================================
+function scenePlasmaSphere(x, y, audio) {
+  const t     = audio.noiseT * 10;
+  const freqX = 3.5 + audio.normMids  * 4;
+  const freqY = 3.5 + audio.normHighs * 4;
+
+  const wave1 = Math.sin(x * freqX + t * 1.0);
+  const wave2 = Math.sin(y * freqY + t * 0.7);
+  let bright  = (wave1 + wave2 + 2) / 4;
+  bright = Math.min(1, bright + audio.impactEnvelope * 0.15);
+
+  const threshold = 0.45 - audio.normSub * 0.25;
+  if (bright < threshold) return ' ';
+
+  const intensity = (bright - threshold) / (1 - threshold);
+  return PLASMA_CHARS[Math.min(PLASMA_CHARS.length - 1, Math.floor(intensity * PLASMA_CHARS.length))];
+}
+
+// =========================================================
+// Scene registry + palette system
+// =========================================================
+const SCENES = [sceneRadialBurst, sceneNorthernLights, scenePlasmaSphere];
+
+const PALETTES = [
+  { gradient: false },
+  { gradient: true,  colors: '#9933ff, #3366ff, #00bbee, #00ee88, #00aacc, #9933ff', angleBase: 90,  angleAmp: 45, angleSpeed: 0.25 },
+  { gradient: true,  colors: '#C200FB, #EC0868, #FC2F00, #EC7D10, #FFBC0A, #C200FB', angleBase: 135, angleAmp: 30, angleSpeed: 0.40 },
+];
+
+function applyPalette(idx) {
+  const p = PALETTES[idx];
+  if (p.gradient) {
+    display.style.webkitBackgroundClip = 'text';
+    display.style.webkitTextFillColor  = 'transparent';
+    display.style.backgroundClip       = 'text';
+  } else {
+    display.style.background           = '';
+    display.style.webkitBackgroundClip = '';
+    display.style.webkitTextFillColor  = '#ffffff';
+    display.style.backgroundClip       = '';
+    display.style.filter               = '';
+  }
+}
+
+// =========================================================
+// Scene transition state
+// =========================================================
+let sceneIdx        = 0;
+let nextSceneIdx    = null;
+let transitionT     = 0;
+let transitionStart = 0;
+let wipeSeed        = 0;
+let lastTransBeat   = -999;
+
+function updateSceneTransition(currentTime) {
+  if (!detectedBpm) return;
+
+  const bd   = 60 / detectedBpm;
+  const beat = Math.floor(currentTime / bd);
+
+  if (nextSceneIdx !== null) {
+    const duration = TRANSITION_BEATS * bd;
+    transitionT = Math.min(1, (currentTime - transitionStart) / duration);
+    if (transitionT >= 1) {
+      sceneIdx     = nextSceneIdx;
+      nextSceneIdx = null;
+      transitionT  = 0;
+      applyPalette(sceneIdx);
+    }
+  }
+
+  if (
+    nextSceneIdx === null &&
+    beat > 0 &&
+    beat % PHRASE_BEATS === 0 &&
+    beat !== lastTransBeat &&
+    beat - lastTransBeat >= PHRASE_BEATS
+  ) {
+    nextSceneIdx    = (sceneIdx + 1) % SCENES.length;
+    transitionStart = currentTime;
+    wipeSeed        = Math.random() * 1000;
+    lastTransBeat   = beat;
+  }
+}
+
+// =========================================================
+// BPM — tap tempo only (no file tag / buffer analysis)
+// =========================================================
+let detectedBpm = null;
+let tapTimes    = [];
+let tapTimeout  = null;
+
+function handleTap() {
+  const now = Date.now();
+  tapTimes.push(now);
+  if (tapTimes.length > 8) tapTimes.shift();
+
+  clearTimeout(tapTimeout);
+  tapTimeout = setTimeout(() => { tapTimes = []; }, 2000);
+
+  if (tapTimes.length >= 2) {
+    const intervals = [];
+    for (let i = 1; i < tapTimes.length; i++)
+      intervals.push(tapTimes[i] - tapTimes[i-1]);
+    const avg = intervals.reduce((a,b) => a+b, 0) / intervals.length;
+    const tapped = Math.round(60000 / avg * 10) / 10;
+    if (tapped > 60 && tapped < 220) {
+      setBpm(tapped);
+      micBpm.textContent = Math.round(tapped) + ' bpm';
+      micBpm.hidden      = false;
+      clearTimeout(micBpm._hide);
+      micBpm._hide = setTimeout(() => { micBpm.hidden = true; }, 2500);
+    }
+  }
+}
+
+function setBpm(bpm) {
+  detectedBpm   = bpm;
+  lastTransBeat = -999;
+}
+
+function triggerNextScene() {
+  if (nextSceneIdx !== null) return;
+  nextSceneIdx    = (sceneIdx + 1) % SCENES.length;
+  transitionStart = audioCtx ? audioCtx.currentTime : 0;
+  wipeSeed        = Math.random() * 1000;
+  lastTransBeat   = -999;
+}
+
+// =========================================================
+// Grid sizing — always full viewport height
+// =========================================================
+function gridSize() {
+  return {
+    cols: Math.max(20, Math.floor(window.innerWidth  / CHAR_W) - 2),
+    rows: Math.max(10, Math.floor(window.innerHeight / CHAR_H) - 1),
+  };
+}
+
+// =========================================================
+// DOM refs
+// =========================================================
+const stage         = document.getElementById('stage');
+const startUI       = document.getElementById('start-ui');
+const micBtn        = document.getElementById('mic-btn');
+const displayWrap   = document.getElementById('display-wrap');
+const display       = document.getElementById('display');
+const treelineLayer = document.getElementById('treeline-layer');
+const hint          = document.getElementById('hint');
+const errorEl       = document.getElementById('error');
+const micStop       = document.getElementById('mic-stop');
+const micBpm        = document.getElementById('mic-bpm');
+
+// =========================================================
+// Events
+// =========================================================
+micBtn.addEventListener('click', startMic);
+micStop.addEventListener('click', stop);
+document.addEventListener('keydown', e => {
+  if (e.key === 't' || e.key === 'T') handleTap();
+  if (e.key === 'n' || e.key === 'N') triggerNextScene();
+});
+
+// =========================================================
+// State
+// =========================================================
+let rafId        = null;
+let stream       = null;
+let audioCtx     = null;
+let analyserNode = null;
+
+// =========================================================
+// Teardown
+// =========================================================
+function _teardown() {
+  if (rafId)    { cancelAnimationFrame(rafId); rafId = null; }
+  if (stream)   { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  if (audioCtx) { audioCtx.close(); audioCtx = null; }
+  analyserNode = null;
+  sceneIdx = 0; nextSceneIdx = null; transitionT = 0; lastTransBeat = -999;
+  detectedBpm = null; tapTimes = [];
+}
+
+// =========================================================
+// Microphone input
+// =========================================================
+async function startMic() {
+  _teardown();
+  try {
+    stream   = await navigator.mediaDevices.getUserMedia({ audio: true });
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const source = audioCtx.createMediaStreamSource(stream);
+    analyserNode = makeAnalyser();
+    source.connect(analyserNode);
+
+    startUI.hidden      = true;
+    displayWrap.hidden  = false;
+    hint.hidden         = false;
+    micStop.hidden      = false;
+
+    applyPalette(sceneIdx);
+    startRenderLoop();
+  } catch (err) { showError(err); }
+}
+
+// =========================================================
+// Analyser setup
+// =========================================================
+function makeAnalyser() {
+  const a = audioCtx.createAnalyser();
+  a.fftSize = FFT_SIZE;
+  a.smoothingTimeConstant = 0.35;
+  return a;
+}
+
+// =========================================================
+// Render loop
+// =========================================================
+function startRenderLoop() {
+  const freqData = new Uint8Array(analyserNode.frequencyBinCount);
+  let peakSub  = 0.05, peakPads  = 0.05, peakMids  = 0.05, peakHighs  = 0.05;
+  let floorSub = 0,    floorPads = 0,    floorMids = 0,    floorHighs = 0;
+  const PEAK_DECAY = 0.999;
+  const FLOOR_RISE = 0.0003;
+  let prevRawSub = 0, impactEnvelope = 0;
+
+  function frame() {
+    rafId = requestAnimationFrame(frame);
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+
+    analyserNode.getByteFrequencyData(freqData);
+
+    // ---- Band measurements ----
+    let sSum = 0, pSum = 0, mSum = 0, hPeak = 0;
+    for (let i = 0;   i < S; i++) sSum += freqData[i];
+    for (let i = S;   i < P; i++) pSum += freqData[i];
+    for (let i = P;   i < M; i++) mSum += freqData[i];
+    for (let i = M;   i < H; i++) { if (freqData[i] > hPeak) hPeak = freqData[i]; }
+
+    const rawSub   = Math.min(1, sSum / S     / 255 * SENSITIVITY);
+    const rawPads  = Math.min(1, pSum / (P-S) / 255 * SENSITIVITY * 1.2);
+    const rawMids  = Math.min(1, mSum / (M-P) / 255 * SENSITIVITY * 1.6);
+    const rawHighs = Math.min(1, hPeak        / 255 * SENSITIVITY * 1.8);
+
+    peakSub   = Math.max(rawSub,   peakSub   * PEAK_DECAY);
+    peakPads  = Math.max(rawPads,  peakPads  * PEAK_DECAY);
+    peakMids  = Math.max(rawMids,  peakMids  * PEAK_DECAY);
+    peakHighs = Math.max(rawHighs, peakHighs * PEAK_DECAY);
+
+    floorSub   = Math.min(rawSub,   floorSub   + FLOOR_RISE);
+    floorPads  = Math.min(rawPads,  floorPads  + FLOOR_RISE);
+    floorMids  = Math.min(rawMids,  floorMids  + FLOOR_RISE);
+    floorHighs = Math.min(rawHighs, floorHighs + FLOOR_RISE);
+
+    const normSub   = Math.min(1, Math.max(0, (rawSub   - floorSub)   / Math.max(peakSub   - floorSub,   0.05)));
+    const normPads  = Math.min(1, Math.max(0, (rawPads  - floorPads)  / Math.max(peakPads  - floorPads,  0.05)));
+    const normMids  = Math.min(1, Math.max(0, (rawMids  - floorMids)  / Math.max(peakMids  - floorMids,  0.05)));
+    const normHighs = Math.min(1, Math.max(0, (rawHighs - floorHighs) / Math.max(peakHighs - floorHighs, 0.05)));
+
+    const effectiveRadius = 0.2 + rawSub * 0.8;
+
+    const rise = Math.max(0, rawSub - prevRawSub);
+    impactEnvelope = Math.min(1, impactEnvelope + rise * 5) * 0.87;
+    prevRawSub = rawSub;
+
+    const noiseT = audioCtx.currentTime * 0.08;
+
+    const audio = {
+      rawSub, rawPads, rawMids, rawHighs,
+      normSub, normPads, normMids, normHighs,
+      effectiveRadius, impactEnvelope, noiseT,
+      freqData, peakSub, peakPads, peakMids, peakHighs,
+    };
+
+    updateSceneTransition(audioCtx.currentTime);
+
+    // ---- Gradient animation ----
+    if (PALETTES[sceneIdx].gradient) {
+      const p     = PALETTES[sceneIdx];
+      const angle = p.angleBase + p.angleAmp * Math.sin(noiseT * p.angleSpeed);
+      display.style.background           = `linear-gradient(${angle}deg, ${p.colors})`;
+      display.style.webkitBackgroundClip = 'text';
+      display.style.webkitTextFillColor  = 'transparent';
+      display.style.backgroundClip       = 'text';
+      display.style.filter               = '';
+    } else {
+      display.style.filter = '';
+    }
+
+    // ---- Grid render ----
+    const { cols, rows } = gridSize();
+    const useTreelineLayer = sceneIdx === 1 && nextSceneIdx === null;
+    treelineLayer.hidden = !useTreelineLayer;
+    let out = '', treeOut = '';
+
+    for (let row = 0; row < rows; row++) {
+      for (let col = 0; col < cols; col++) {
+        const nx = (col - cols / 2) / (cols / 2);
+        const ny = (row - rows / 2) / (rows / 2);
+
+        let ch;
+        if (nextSceneIdx !== null) {
+          const cellThresh = (simplex2(nx * 1.5 + wipeSeed, ny * 1.5 + wipeSeed * 0.61) + 1) / 2;
+          ch = transitionT > cellThresh
+            ? SCENES[nextSceneIdx](nx, ny, audio)
+            : SCENES[sceneIdx](nx, ny, audio);
+        } else {
+          ch = SCENES[sceneIdx](nx, ny, audio);
+        }
+
+        if (useTreelineLayer) {
+          const xFrac = (nx + 1) / 2;
+          const yFrac = (ny + 1) / 2;
+          const ground = groundAt(xFrac);
+          const rowH   = 1 / rows;
+          if (yFrac >= ground + rowH) {
+            out += ' '; treeOut += ' ';
+          } else if (yFrac >= ground) {
+            const slope = groundAt(xFrac + 0.01) - groundAt(xFrac - 0.01);
+            const horizChar = slope > 0.003 ? '\\' : slope < -0.003 ? '/' : '_';
+            out += ' '; treeOut += horizChar;
+          } else {
+            out += ch; treeOut += ' ';
+          }
+        } else {
+          out += ch;
+        }
+      }
+      out += '\n';
+      if (useTreelineLayer) treeOut += '\n';
+    }
+
+    display.textContent = out;
+    if (useTreelineLayer) treelineLayer.textContent = treeOut;
+  }
+
+  frame();
+}
+
+// =========================================================
+// Stop
+// =========================================================
+function stop() {
+  _teardown();
+  display.textContent       = '';
+  treelineLayer.textContent = '';
+  treelineLayer.hidden      = true;
+  displayWrap.hidden        = true;
+  hint.hidden               = true;
+  micStop.hidden            = true;
+  micBpm.hidden             = true;
+  startUI.hidden            = false;
+  applyPalette(0);
+}
+
+function showError(err) {
+  displayWrap.hidden  = true;
+  errorEl.hidden      = false;
+  errorEl.textContent = 'Could not start: ' + err.message +
+    '. Check mic permissions or make sure the page is served over HTTPS.';
+}
+</script>
+</body>
+</html>
